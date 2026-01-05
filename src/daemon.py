@@ -1,21 +1,38 @@
+import inspect
 import os
 import re
 import uuid
+import json
 import copy
 import logging
 import asyncio
 import tomllib
 import argparse
+import warnings
 
 import dbus_fast
 import dbus_fast.aio
 
 from enum import StrEnum
-from functools import partial
-from typing import Optional, Any
+from functools import partial, wraps
+from typing import Callable, Optional, Any
 from dataclasses import dataclass
 
+RELEVANT_LOG_RECORD_ELEMENTS = ["created", "message", "levelname", "pathname", "lineno", "funcName", "exc_info", "exc_text", "stack_info"]
+class JSONLoggingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        super(JSONLoggingFormatter, self).format(record)
+        output = {k: record.__dict__[k] for k in RELEVANT_LOG_RECORD_ELEMENTS}
+        return json.dumps(output)
+
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.DEBUG)
+
+json_formatter = JSONLoggingFormatter()
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(json_formatter)
+
+logger.addHandler(console_handler)
 
 RESGUARD_SERVICE_NAME = "com.resguard.Resguard1"
 RESGUARD_MANAGER_INTERFACE_NAME = f"{RESGUARD_SERVICE_NAME}.Manager"
@@ -90,6 +107,10 @@ INTROSPECTION_XML = f"""
 </node>
 """     
 
+class ResguardError(StrEnum):
+    NO_ALLOCATION_FOUND = f"{RESGUARD_SERVICE_NAME}.Error.NoAllocationFound"
+    TRANSACTION_ONGOING = f"{RESGUARD_SERVICE_NAME}.Error.TransactionOngoing"
+
 MEMORY_REGEX = re.compile(r"(?i)([0-9]*)(kib|kb|mib|mb|gib|gb|tib|tb)")
 
 def string_to_bytes(memstr: str) -> int:
@@ -106,7 +127,7 @@ def string_to_bytes(memstr: str) -> int:
     except Exception:
         pass
 
-    match = MEMORY_REGEX.match(memstr)
+    match = MEMORY_REGEX.match(memstr.replace(" ", ""))
     if match is None:
         raise ValueError(f"Could not convert '{memstr}' to byte value")
     
@@ -186,6 +207,12 @@ class AllocationUUIDInvalidError(Exception):
 class InvalidResourceRequestError(Exception):
     ...
 
+class TransactionOngoingError(Exception):
+    ...
+
+class InternalStateError(Exception):
+    ...
+
 class ResourceCounter:
     def __init__(self, min_memory: int, min_cores: int, max_memory: int, max_cores: int, default_memory: int, default_cores: int) -> None:
         self.min_cores = min_cores
@@ -200,8 +227,11 @@ class ResourceCounter:
         self._available_cores = max_cores
         self._available_memory = max_memory
 
-        self._active_allocation = {}
-        self._user_to_alloc_map = {}
+        self._pending_allocation: Optional[tuple[str, Optional[dict[str, int]], Optional[dict[str, int]]]] = None
+        self._active_allocation: dict[str, dict[str, int]] = {}
+        self._user_to_alloc_map: dict[int, str] = {}
+
+        self.lock = asyncio.Lock()
 
     def get_available_cores(self) -> int:
         return self._available_cores
@@ -228,18 +258,90 @@ class ResourceCounter:
         data = self._active_allocation[alloc_uuid]
         return (uid, alloc_uuid, data["memory"], data["cores"])
 
-    def create_allocation(self, uid: int, memory: int, cores: int, bypass_availability_check: bool = False) -> str:
+    def commit(self):
+        allocation_change = self._pending_allocation
+        if allocation_change is None:
+            raise RuntimeError(f"there is no pending transaction to commit")
+
+        handled = False
+        alloc_uuid, current_alloc, new_alloc = allocation_change
+
+        # this means we are newly allocating a session
+        if not handled and (current_alloc is None and not new_alloc is None):
+            uid, cores, memory = new_alloc["uid"], new_alloc["cores"], new_alloc["memory"]
+
+            self._available_cores -= cores
+            self._available_memory -= memory
+
+            self._pending_allocation = None
+            self._active_allocation[alloc_uuid] = new_alloc
+            self._user_to_alloc_map[uid] = alloc_uuid
+
+            handled = True
+
+        # this means we are adjusting an allocation
+        if not handled and (not current_alloc is None and not new_alloc is None):
+            current_uid, current_cores, current_mem = current_alloc["uid"], current_alloc["cores"], current_alloc["memory"]
+            new_uid, new_cores, new_mem = new_alloc["uid"], new_alloc["cores"], new_alloc["memory"]
+            assert current_uid == new_uid, f"current uid '{current_uid}' and new uid '{new_uid}' do not match"
+
+            delta_memory = new_mem - current_mem
+            delta_cores = new_cores - current_cores
+
+            self._available_cores -= delta_cores
+            self._available_memory -= delta_memory
+
+            self._pending_allocation = None
+            self._active_allocation[alloc_uuid] = new_alloc
+            self._user_to_alloc_map[current_uid] = alloc_uuid
+
+            handled = True
+
+        # finally the case of deallocation
+        if not handled and (not current_alloc is None and new_alloc is None):
+            uid, cores, memory = current_alloc["uid"], current_alloc["cores"], current_alloc["memory"]
+
+            self._pending_allocation = None
+            removed_alloc_uuid = self._active_allocation.pop(alloc_uuid, None)
+            removed_uid = self._user_to_alloc_map.pop(uid, None)
+
+            if (removed_alloc_uuid is None) != (removed_uid is None):
+                logger.error(f"internal state was partial after deallocation: removed alloc uuid '{removed_alloc_uuid}' and user uid '{removed_uid}'")
+                raise RuntimeError(f"invalid internal state detected for allocation '{alloc_uuid}'")
+
+            if removed_alloc_uuid is None and removed_uid is None:
+                logger.warning(f"invalid state for allocation uuid '{alloc_uuid}': allocation uuid and uid were already removed before committing the transaction. this likely indicates the user logged off by themselves during the transation")
+            else:
+                self._available_cores += cores
+                self._available_memory += memory
+
+            handled = True
+
+        if not handled:
+            raise RuntimeError(f"ran into unhandeled case for allocation '{alloc_uuid}'")
+
+        return
+    
+    def abort(self):
+        if self._pending_allocation is None:
+            return
+
+        self._pending_allocation = None
+
+        return
+
+    def force_create_allocation(self, uid: int, memory: int, cores: int) -> str:
+        # the rationale for having this method here is that there may be a situation where a user logs in
+        # but there are no more allocatable resources from the view point of resguard. since we cannot/do not want to abort
+        # the login, we over-allocate and hope that we do not run out of resources in this case
+        # TODO: this allows for having negative memory and/or cores. this is an active decision to always allow user login,
+        #       but does open up the issue of what to do when resources are negative. we could optionally decrease other users'
+        #       allocations to make space or use memory.high limits below the allocation of all users to aggresively reclaim space
+        #       but this may come at the cost of having slow processes that run right at the edge of the allocation
+
         assert isinstance(uid, int), "uid needs to be an integer"
         assert isinstance(memory, int), "memory needs to be an integer"
         assert isinstance(cores, int), "cores needs to be an integer"
-
-        # the rationale for having the bypass here is that there may be a situation where a user logs in
-        # but there are no more allocatable resources from the view point of resguard. since we cannot/do not want to abort
-        # the login, we over-allocate and hope that we do not run out of resources
-        # TODO: while this is an internal API, this does open up the possibility to have negative available resources
-        #       this is both wonky and also a risk as it may allow to heavily over-allocate when settings are wrong?
-        if (memory > self._available_memory or cores > self._available_cores) and not bypass_availability_check:
-            raise InsufficientResourcesError("not enough resources available to make allocation")
 
         if uid in self._user_to_alloc_map:
             raise UserHasExistingAllocationError(f"user {uid} has an existing allocation already")
@@ -254,6 +356,27 @@ class ResourceCounter:
         self._available_memory -= memory
 
         return alloc_uuid
+
+    def create_allocation(self, uid: int, memory: int, cores: int) -> str:
+        assert isinstance(uid, int), "uid needs to be an integer"
+        assert isinstance(memory, int), "memory needs to be an integer"
+        assert isinstance(cores, int), "cores needs to be an integer"
+
+        if (memory > self._available_memory or cores > self._available_cores):
+            raise InsufficientResourcesError("not enough resources available to make allocation")
+
+        if uid in self._user_to_alloc_map:
+            raise UserHasExistingAllocationError(f"user '{uid}' already has an existing allocation")
+
+        if not self._pending_allocation is None:
+            raise TransactionOngoingError(f"there is currently a transaction ongoing, try again in a few seconds. this likely indicates that a lock is missing somewhere, as the critical section should not be interruptible")
+
+        alloc_uuid = uuid.uuid4().hex
+        assert not alloc_uuid in self._active_allocation, "uuid clash with existing allocations"
+
+        self._pending_allocation = (alloc_uuid, None, {"memory": memory, "cores": cores, "uid": uid})
+
+        return alloc_uuid
     
     def adjust_allocation(self, alloc_uuid: str, new_memory: int, new_cores: int) -> str:
         assert isinstance(alloc_uuid, str), "allocation uuid needs to be a string"
@@ -263,7 +386,7 @@ class ResourceCounter:
         if not alloc_uuid in self._active_allocation:
             raise AllocationUUIDInvalidError(f"could not find active allocation with uuid '{alloc_uuid}'")
 
-        if new_memory <= self.min_memory or new_cores < self.min_cores:
+        if new_memory < self.min_memory or new_cores < self.min_cores:
             raise InvalidResourceRequestError(f"specify at least {self.min_cores} cores and {self.min_memory} bytes for the resource request")
 
         delta_mem = new_memory - self._active_allocation[alloc_uuid]["memory"]
@@ -276,32 +399,50 @@ class ResourceCounter:
         if delta_mem > 0 and delta_mem > self._available_memory:
             raise InsufficientResourcesError(f"{self._available_memory} available bytes are insufficient to accomodate increase by {delta_mem} bytes for allocation")
 
-        current_allocation = self._active_allocation[alloc_uuid]
-        self._active_allocation[alloc_uuid] = {"memory": new_memory, "cores": new_cores, "uid": current_allocation["uid"]}
+        if not self._pending_allocation is None:
+            raise TransactionOngoingError(f"there is currently a transaction ongoing, try again in a few seconds. this likely indicates that a lock is missing somewhere, as the critical section should not be interruptible")
 
-        self._available_memory -= delta_mem
-        self._available_cores -= delta_cores
+        current_allocation = self._active_allocation[alloc_uuid]
+        new_allocation = {"memory": new_memory, "cores": new_cores, "uid": current_allocation["uid"]}
+        self._pending_allocation = (alloc_uuid, current_allocation, new_allocation)
 
         return alloc_uuid
-    
-    def release_allocation(self, alloc_uuid: str) -> str:
+
+    def force_release_allocation(self, alloc_uuid: str) -> str:
         assert isinstance(alloc_uuid, str), "allocation uuid needs to be a string"
 
         if not alloc_uuid in self._active_allocation:
             raise NoAllocationWithUUIDError(f"Could not find allocation with given UUID '{alloc_uuid}'")
 
         alloc = self._active_allocation[alloc_uuid]
-        uid = alloc["uid"]
-        memory = alloc["memory"]
-        cores = alloc["cores"]
+        uid, cores, memory = alloc["uid"], alloc["cores"], alloc["memory"]
 
         self._available_cores += cores
         self._available_memory += memory
 
-        del self._active_allocation[alloc_uuid]
-        del self._user_to_alloc_map[uid]
+        popped_alloc_uuid = self._active_allocation.pop(alloc_uuid, None)
+        popped_uid = self._user_to_alloc_map.pop(uid, None)
+        if popped_alloc_uuid is None or popped_uid is None:
+            raise InternalStateError(f"tried to remove allocation after logout, but some state was missing: removed allocation uuid '{alloc_uuid}' and uid '{popped_uid}'")
 
         return alloc_uuid
+
+    def release_allocation(self, alloc_uuid: str) -> str:
+        assert isinstance(alloc_uuid, str), "allocation uuid needs to be a string"
+
+        if not alloc_uuid in self._active_allocation:
+            raise NoAllocationWithUUIDError(f"Could not find allocation with given UUID '{alloc_uuid}'")
+
+        if not self._pending_allocation is None:
+            raise TransactionOngoingError(f"there is currently a transaction ongoing, try again in a few seconds. this likely indicates that a lock is missing somewhere, as the critical section should not be interruptible")
+
+        alloc = self._active_allocation[alloc_uuid]
+        self._pending_allocation = (alloc_uuid, alloc, None)
+
+        return alloc_uuid
+
+class UnrecoverableError(Exception):
+    ...
 
 async def get_user_uid(bus: dbus_fast.aio.MessageBus, caller: str) -> int:
     msg = dbus_fast.Message(
@@ -355,6 +496,17 @@ def parse_varargs(varargs: list[tuple[str, dbus_fast.Variant]], args_of_interest
 
     return result
 
+def debug_log_entry_exit(f):
+    @wraps(f)
+    async def decorated(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message, *args, **kwargs):
+        logger.debug(f"entering function '{f.__name__}'")
+        res = await f(rc, rbac, bus, msg, *args, **kwargs)
+        logger.debug(f"exiting function '{f.__name__}'")
+        return res
+    
+    return decorated
+
+@debug_log_entry_exit
 async def handle_create_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     error = False
     error_type = None
@@ -368,10 +520,10 @@ async def handle_create_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
         caller_uid = await get_user_uid(bus=bus, caller=caller)
     except Exception as e:
         error = True
-        error_type = dbus_fast.constants.ErrorType.FAILED
-        error_message = f"could not get uid for caller '{caller}'"
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = f"could not get uid for caller '{caller}': {str(e)}"
 
-        logging.exception(error_message)
+        logger.exception(error_message)
 
     if error or caller_uid is None:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -380,24 +532,6 @@ async def handle_create_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
             msg,
             error_name=error_type,
             error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
-
-    if cores < rc.min_cores or cores > rc.max_cores:
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
-            error_text=f"number of cores needs to be between {rc.min_cores} and {rc.max_cores}, got {cores} instead"
-        )
-        await bus.send(ret_msg)
-        return
-
-    if memory < rc.min_memory or memory > rc.max_memory:
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
-            error_text=f"memory needs to be between {rc.min_memory} and {rc.max_memory} bytes, but got {memory} bytes instead"
         )
         await bus.send(ret_msg)
         return
@@ -414,15 +548,16 @@ async def handle_create_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
         error = not rbac.user_has_permission(caller_uid, required_role)
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        if error:
-            logging.critical(f"user '{caller_uid}' tried to create an allocation without having the required role '{required_role.value}'")
     except UserDoesNotExistError as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
+    except Exception as e:
+        error = True
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = str(e)
 
-        logging.critical(f"user '{caller_uid}' tried to create an allocation without being listed as a user of resguard")
+        logger.exception(e)
 
     if error:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -435,58 +570,96 @@ async def handle_create_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
         await bus.send(ret_msg)
         return
 
-    alloc_uuid = None
-    try:
-        alloc_uuid = rc.create_allocation(uid=uid, memory=memory, cores=cores)
-    except InsufficientResourcesError as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.LIMITS_EXCEEDED
-        error_message = str(e)
+    # critical section in which we rely on constant internal state of the ResourceCounter
+    async with rc.lock:
+        if not rc.get_allocation(uid) is None:
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.CLIENT_ERROR,
+                error_text=f"user '{uid}' already has an existing allocation"
+            )
+            await bus.send(ret_msg)
+            return
 
-        logging.exception(error_message)
-    except UserHasExistingAllocationError as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.FAILED
-        error_message = str(e)
+        if cores < rc.min_cores or cores > rc.max_cores:
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
+                error_text=f"number of cores needs to be between {rc.min_cores} and {rc.max_cores}, got {cores} instead"
+            )
+            await bus.send(ret_msg)
+            return
 
-        logging.exception(error_message)
-    except Exception as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
-        error_message = str(e)
+        if memory < rc.min_memory or memory > rc.max_memory:
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
+                error_text=f"memory needs to be between {rc.min_memory} and {rc.max_memory} bytes, but got {memory} bytes instead"
+            )
+            await bus.send(ret_msg)
+            return
 
-        logging.exception(error_message)
+        alloc_uuid = None
+        try:
+            alloc_uuid = rc.create_allocation(uid=uid, memory=memory, cores=cores)
+        except InsufficientResourcesError as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.LIMITS_EXCEEDED
+            error_message = str(e)
+        except UserHasExistingAllocationError as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.CLIENT_ERROR
+            error_message = str(e)
+        except TransactionOngoingError as e:
+            error = True
+            error_type = ResguardError.TRANSACTION_ONGOING
+            error_message = str(e)
 
-    if error or alloc_uuid is None:
-        assert not error_message is None, "error message needs to be set before exiting"
-        assert not error_type is None, "error type needs to be set before exiting"
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=error_type,
-            error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
+            # log this as it means we forgot to acquire a lock somewhere
+            logger.exception(error_message)
+        except Exception as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+            error_message = str(e)
 
-    try:
-        await adjust_slice(bus, uid, memory, cores)
-    except Exception as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
-        error_message = str(e)
+            logger.exception(error_message)
 
-        logging.exception(error_message)
+        if error or alloc_uuid is None:
+            rc.abort()
 
-    if error:
-        assert not error_message is None, "error message needs to be set before exiting"
-        assert not error_type is None, "error type needs to be set before exiting"
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=error_type,
-            error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
+            assert not error_message is None, "error message needs to be set before exiting"
+            assert not error_type is None, "error type needs to be set before exiting"
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=error_type,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        try:
+            await adjust_slice(bus, uid, memory, cores)
+        except Exception as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+            error_message = str(e)
+
+            logger.exception(error_message)
+
+        if error:
+            rc.abort()
+
+            assert not error_message is None, "error message needs to be set before exiting"
+            assert not error_type is None, "error type needs to be set before exiting"
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=error_type,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        rc.commit()
 
     logger.info(f"user '{caller_uid}' created an allocation for user '{uid}' with {memory} bytes memory and {cores} CPUs")
     ret_msg = dbus_fast.Message.new_method_return(
@@ -497,6 +670,7 @@ async def handle_create_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
     await bus.send(ret_msg)
     return
 
+@debug_log_entry_exit
 async def handle_adjust_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     error = False
     error_type = None
@@ -510,10 +684,10 @@ async def handle_adjust_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
         caller_uid = await get_user_uid(bus=bus, caller=caller)
     except Exception as e:
         error = True
-        error_type = dbus_fast.constants.ErrorType.FAILED
-        error_message = f"could not get uid for caller '{caller}'"
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = f"could not get uid for caller '{caller}': {str(e)}"
 
-        logging.exception(error_message)
+        logger.exception(error_message)
 
     if error or caller_uid is None:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -522,24 +696,6 @@ async def handle_adjust_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
             msg,
             error_name=error_type,
             error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
-
-    if new_cores < rc.min_cores or new_cores > rc.max_cores:
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
-            error_text=f"number of cores needs to be between {rc.min_cores} and {rc.max_cores}, got {new_cores} instead"
-        )
-        await bus.send(ret_msg)
-        return
-
-    if new_memory < rc.min_memory or new_memory > rc.max_memory:
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
-            error_text=f"memory needs to be between {rc.min_memory} and {rc.max_memory} bytes, but got {new_memory} bytes instead"
         )
         await bus.send(ret_msg)
         return
@@ -556,91 +712,16 @@ async def handle_adjust_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
         error = not rbac.user_has_permission(caller_uid, required_role)
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        if error:
-            logger.critical(f"user '{caller_uid}' tried to adjust allocation '{alloc_uuid}' for user '{uid}' without having the required role '{required_role.value}'")
     except UserDoesNotExistError as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        logger.critical(f"user '{caller_uid}' tried to adjust allocation '{alloc_uuid}' for user '{uid}', who is not a monitored user of resguard")
-
-    if error:
-        assert not error_message is None, "error message needs to be set before exiting"
-        assert not error_type is None, "error type needs to be set before exiting"
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=error_type,
-            error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
-
-    if not rc.allocation_exists(alloc_uuid=alloc_uuid):
-        logger.critical(f"user '{caller_uid}' tried to adjust non-existent allocation '{alloc_uuid}' for user '{uid}'")
-
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
-            error_text=f"allocation with uuid '{alloc_uuid}' does not exist"
-        )
-        await bus.send(ret_msg)
-        return
-
-    if not rc.user_owns_allocation(uid=uid, alloc_uuid=alloc_uuid):
-        logger.critical(f"user '{caller_uid}' tried to adjust allocation '{alloc_uuid}' for user '{uid}' who does not own the allocation")
-
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
-            error_text=f"user '{uid}' does not own allocation '{alloc_uuid}'"
-        )
-        await bus.send(ret_msg)
-        return
-
-    _, _, current_memory, current_cores = rc.get_allocation(uid) # type: ignore
-
-    try:
-        _ = rc.adjust_allocation(alloc_uuid=alloc_uuid, new_cores=new_cores, new_memory=new_memory)
-    except AllocationUUIDInvalidError as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.INVALID_ARGS
-        error_message = str(e)
-    except InvalidResourceRequestError as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.INVALID_ARGS
-        error_message = str(e)
-    except InsufficientResourcesError as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.LIMITS_EXCEEDED
-        error_message = str(e)
     except Exception as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
-        error_message = "internal service error during allocation adjustment"
+        error_message = str(e)
 
-        logging.exception(error_message)
-    
-    if error:
-        assert not error_message is None, "error message needs to be set before exiting"
-        assert not error_type is None, "error type needs to be set before exiting"
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=error_type,
-            error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
-
-    try:
-        await adjust_slice(bus, uid, memory=new_memory, cores=new_cores)
-    except Exception as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
-        error_message = "internal service error during slice adjustment"
-
-        logging.exception(error_message)
+        logger.exception(e)
 
     if error:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -652,6 +733,109 @@ async def handle_adjust_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
         )
         await bus.send(ret_msg)
         return
+
+    # critical section in which we rely on constant internal state of the ResourceCounter
+    async with rc.lock:
+        if not rc.allocation_exists(alloc_uuid=alloc_uuid):
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
+                error_text=f"allocation with uuid '{alloc_uuid}' does not exist for user '{uid}'"
+            )
+            await bus.send(ret_msg)
+            return
+
+        if not rc.user_owns_allocation(uid=uid, alloc_uuid=alloc_uuid):
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
+                error_text=f"user '{uid}' does not own allocation '{alloc_uuid}'"
+            )
+            await bus.send(ret_msg)
+            return
+
+        if new_cores < rc.min_cores or new_cores > rc.max_cores:
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
+                error_text=f"number of cores needs to be between {rc.min_cores} and {rc.max_cores}, got {new_cores} instead"
+            )
+            await bus.send(ret_msg)
+            return
+
+        if new_memory < rc.min_memory or new_memory > rc.max_memory:
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.LIMITS_EXCEEDED,
+                error_text=f"memory needs to be between {rc.min_memory} and {rc.max_memory} bytes, but got {new_memory} bytes instead"
+            )
+            await bus.send(ret_msg)
+            return
+
+        try:
+            _ = rc.adjust_allocation(alloc_uuid=alloc_uuid, new_cores=new_cores, new_memory=new_memory)
+        except AllocationUUIDInvalidError as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INVALID_ARGS
+            error_message = str(e)
+        except InvalidResourceRequestError as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INVALID_ARGS
+            error_message = str(e)
+        except InsufficientResourcesError as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.LIMITS_EXCEEDED
+            error_message = str(e)
+        except TransactionOngoingError as e:
+            error = True
+            error_type = ResguardError.TRANSACTION_ONGOING
+            error_message = str(e)
+
+            # log this as it means we forgot to acquire a lock somewhere
+            logger.exception(error_message)
+        except Exception as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+            error_message = "internal service error during allocation adjustment"
+
+            logger.exception(error_message)
+        
+        if error:
+            rc.abort()
+
+            assert not error_message is None, "error message needs to be set before exiting"
+            assert not error_type is None, "error type needs to be set before exiting"
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=error_type,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        try:
+            await adjust_slice(bus, uid, memory=new_memory, cores=new_cores)
+        except Exception as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+            error_message = "internal service error during slice adjustment"
+
+            logger.exception(error_message)
+
+        if error:
+            rc.abort()
+
+            assert not error_message is None, "error message needs to be set before exiting"
+            assert not error_type is None, "error type needs to be set before exiting"
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=error_type,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        rc.commit()
 
     logger.info(f"user '{caller_uid}' adjusted an allocation for user '{uid}' to {new_memory} bytes memory and {new_cores} CPUs")
     ret_msg = dbus_fast.Message.new_method_return(
@@ -662,6 +846,7 @@ async def handle_adjust_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fa
     await bus.send(ret_msg)
     return
 
+@debug_log_entry_exit
 async def handle_release_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     error = None
     error_type = None
@@ -675,8 +860,10 @@ async def handle_release_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_f
         caller_uid = await get_user_uid(bus=bus, caller=caller)
     except Exception as e:
         error = True
-        error_type = dbus_fast.constants.ErrorType.FAILED
-        error_message = f"could not get uid for caller '{caller}'"
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = f"could not get uid for caller '{caller}': {str(e)}"
+
+        logger.exception(error_message)
 
     if error or caller_uid is None:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -701,71 +888,16 @@ async def handle_release_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_f
         error = not rbac.user_has_permission(caller_uid, required_role)
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        if error:
-            logging.critical(f"user '{caller_uid}' tried to create an allocation without having the required role '{required_role.value}'")
     except UserDoesNotExistError as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        logging.critical(f"user '{caller_uid}' tried to create an allocation without being listed as a user of resguard")
-
-    if error:
-        assert not error_message is None, "error message needs to be set before exiting"
-        assert not error_type is None, "error type needs to be set before exiting"
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=error_type,
-            error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
-
-    if not rc.allocation_exists(alloc_uuid=alloc_uuid):
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
-            error_text=f"given allocation uuid '{alloc_uuid}' does not exist"
-        )
-        await bus.send(ret_msg)
-        return
-
-    if not rc.user_owns_allocation(uid=uid, alloc_uuid=alloc_uuid):
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
-            error_text=f"user '{uid}' does not own allocation '{alloc_uuid}'"
-        )
-        await bus.send(ret_msg)
-        return
-
-    try:
-        await reset_slice(bus, uid=uid)
     except Exception as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
-        error_message = "internal error during slice adjustment"
+        error_message = str(e)
 
-        logging.exception(error_message)
-
-    if error:
-        assert not error_message is None, "error message needs to be set before exiting"
-        assert not error_type is None, "error type needs to be set before exiting"
-        ret_msg = dbus_fast.Message.new_error(
-            msg,
-            error_name=error_type,
-            error_text=error_message
-        )
-        await bus.send(ret_msg)
-        return
-
-    try:
-        _ = rc.release_allocation(alloc_uuid=alloc_uuid)
-    except NoAllocationWithUUIDError as e:
-        error = True
-        error_type = dbus_fast.constants.ErrorType.INVALID_ARGS
-        error_message = "did not find allocation with given UUID to release"
+        logger.exception(e)
 
     if error:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -777,6 +909,83 @@ async def handle_release_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_f
         )
         await bus.send(ret_msg)
         return
+
+    # critical section in which we rely on constant internal state of the ResourceCounter
+    async with rc.lock:
+        if not rc.allocation_exists(alloc_uuid=alloc_uuid):
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
+                error_text=f"given allocation uuid '{alloc_uuid}' does not exist"
+            )
+            await bus.send(ret_msg)
+            return
+
+        if not rc.user_owns_allocation(uid=uid, alloc_uuid=alloc_uuid):
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.INVALID_ARGS,
+                error_text=f"user '{uid}' does not own allocation '{alloc_uuid}'"
+            )
+            await bus.send(ret_msg)
+            return
+
+        try:
+            _ = rc.release_allocation(alloc_uuid=alloc_uuid)
+        except NoAllocationWithUUIDError:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INVALID_ARGS
+            error_message = "did not find allocation with given UUID to release"
+        except TransactionOngoingError:
+            error = True
+            error_type = ResguardError.TRANSACTION_ONGOING
+            error_message = f"could not release allocation as there is a transaction ongoing right now, so try again in a few seconds"
+
+            # log this as it means we forgot to acquire a lock somewhere
+            logger.exception(error_message)
+        except Exception as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+            error_message = str(e)
+
+            logger.exception(error_message)
+
+        if error:
+            rc.abort()
+
+            assert not error_message is None, "error message needs to be set before exiting"
+            assert not error_type is None, "error type needs to be set before exiting"
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=error_type,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        try:
+            await reset_slice(bus, uid=uid)
+        except Exception as e:
+            error = True
+            error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+            error_message = f"internal error during slice adjustment: {str(e)}"
+
+            logger.exception(error_message)
+
+        if error:
+            rc.abort()
+
+            assert not error_message is None, "error message needs to be set before exiting"
+            assert not error_type is None, "error type needs to be set before exiting"
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=error_type,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        rc.commit()
 
     logger.info(f"user '{caller_uid}' released an allocation for user '{uid}'")
     ret_msg = dbus_fast.Message.new_method_return(
@@ -787,6 +996,7 @@ async def handle_release_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_f
     await bus.send(ret_msg)
     return
 
+@debug_log_entry_exit
 async def handle_get_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     error = False
     error_type = None
@@ -799,8 +1009,10 @@ async def handle_get_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.
         caller_uid = await get_user_uid(bus=bus, caller=caller)
     except Exception as e:
         error = True
-        error_type = dbus_fast.constants.ErrorType.FAILED
-        error_message = f"could not get uid for caller '{caller}'"
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = f"could not get uid for caller '{caller}': {str(e)}"
+
+        logger.exception(error_message)
 
     if error or caller_uid is None:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -825,15 +1037,16 @@ async def handle_get_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.
         error = not rbac.user_has_permission(caller_uid, required_role)
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        if error:
-            logging.critical(f"user '{caller_uid}' tried to create an allocation without having the required role '{required_role.value}'")
     except UserDoesNotExistError as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
+    except Exception as e:
+        error = True
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = str(e)
 
-        logging.critical(f"user '{caller_uid}' tried to create an allocation without being listed as a user of resguard")
+        logger.exception(e)
 
     if error:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -846,12 +1059,14 @@ async def handle_get_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.
         await bus.send(ret_msg)
         return
 
-    allocation = rc.get_allocation(uid=uid)
+    async with rc.lock:
+        allocation = rc.get_allocation(uid=uid)
+
     if allocation is None:
         ret_msg = dbus_fast.Message.new_error(
             msg,
-            error_name=dbus_fast.constants.ErrorType.FAILED,
-            error_text=f"no active allocation found for user '{caller_uid}'"
+            error_name=ResguardError.NO_ALLOCATION_FOUND,
+            error_text=f"no active allocation found for user '{uid}'"
         )
         await bus.send(ret_msg)
         return
@@ -865,6 +1080,7 @@ async def handle_get_allocation(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.
     await bus.send(ret_msg)
     return
 
+@debug_log_entry_exit
 async def handle_get_available_resources(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     error = False
     error_type = None
@@ -877,10 +1093,10 @@ async def handle_get_available_resources(rc: ResourceCounter, rbac: RBAC, bus: d
         caller_uid = await get_user_uid(bus=bus, caller=caller)
     except Exception as e:
         error = True
-        error_type = dbus_fast.constants.ErrorType.FAILED
-        error_message = f"could not get uid for caller '{caller}'"
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = f"could not get uid for caller '{caller}': {str(e)}"
 
-        logging.exception(error_message)
+        logger.exception(error_message)
 
     if error or caller_uid is None:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -898,15 +1114,16 @@ async def handle_get_available_resources(rc: ResourceCounter, rbac: RBAC, bus: d
         error = not rbac.user_has_permission(caller_uid, required_role)
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
-
-        if error:
-            logging.critical(f"user '{caller_uid}' tried to create an allocation without having the required role '{required_role.value}'")
     except UserDoesNotExistError as e:
         error = True
         error_type = dbus_fast.constants.ErrorType.ACCESS_DENIED
         error_message = f"user '{caller_uid}' does not have required role '{required_role.value}'"
+    except Exception as e:
+        error = True
+        error_type = dbus_fast.constants.ErrorType.INTERNAL_ERROR
+        error_message = str(e)
 
-        logging.critical(f"user '{caller_uid}' tried to create an allocation without being listed as a user of resguard")
+        logger.exception(e)
 
     if error:
         assert not error_message is None, "error message needs to be set before exiting"
@@ -920,15 +1137,26 @@ async def handle_get_available_resources(rc: ResourceCounter, rbac: RBAC, bus: d
         return
 
     logger.info(f"user '{caller_uid}' requested information on available resources")
-    available_cores = rc.get_available_cores()
-    availalbe_memory = rc.get_available_memory()
+    async with rc.lock:
+        available_cores = rc.get_available_cores()
+        available_memory = rc.get_available_memory()
+
     ret_msg = dbus_fast.Message.new_method_return(
         msg,
         signature="tq",
-        body=[availalbe_memory, available_cores]
+        body=[available_memory, available_cores]
     )
     await bus.send(ret_msg)
     return
+
+def check_task_return(future: asyncio.Task, msg: dbus_fast.Message):
+    if not future.done():
+        raise RuntimeError(f"Received pending future in add_done_callback handler")
+
+    try:
+        _ = future.result()
+    except Exception as e:
+        raise UnrecoverableError(f"unrecoverable error occured during request handling. request message was:\ndestination={msg.destination}\npath={msg.path}\ninterface={msg.interface}\nmember={msg.member}\nbody={msg.body}") from e
 
 def service_msg_handler(state: dict[str, Any], msg: dbus_fast.Message):
     rbac: RBAC = state["rbac"]
@@ -939,63 +1167,93 @@ def service_msg_handler(state: dict[str, Any], msg: dbus_fast.Message):
     if (msg.interface == RESGUARD_MANAGER_INTERFACE_NAME and msg.message_type == dbus_fast.MessageType.METHOD_CALL):
         match msg.member:
             case 'CreateAllocation':
-                asyncio.create_task(handle_create_allocation(rc, rbac, bus, msg))
+                asyncio.create_task(handle_create_allocation(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case 'AdjustAllocation':
-                asyncio.create_task(handle_adjust_allocation(rc, rbac, bus, msg))
+                asyncio.create_task(handle_adjust_allocation(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case 'ReleaseAllocation':
-                asyncio.create_task(handle_release_allocation(rc, rbac, bus, msg))
+                asyncio.create_task(handle_release_allocation(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case 'GetAllocation':
-                asyncio.create_task(handle_get_allocation(rc, rbac, bus, msg))
+                asyncio.create_task(handle_get_allocation(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case 'GetAvailableResources':
-                asyncio.create_task(handle_get_available_resources(rc, rbac, bus, msg))
+                asyncio.create_task(handle_get_available_resources(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case _:
                 return_code = False
 
     return return_code
 
+@debug_log_entry_exit
 async def handle_user_login(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     uid, _ = msg.body
     if not rbac.user_is_controlled(uid):
+        logger.debug(f"ignoring event for user '{uid}'")
         return
 
-    try:
-        _ = rc.create_allocation(uid=uid, memory=rc.default_memory, cores=rc.default_cores, bypass_availability_check=True)
-    except Exception as e:
-        logger.exception(f"error during resource allocation for user '{uid}' during login:\n{str(e)}")
+    # Even though force_create_allocation will bypass any transaction scheme on the ResourceCounter, the internal
+    # state may still change due to another concurrent call being scheduled as the dbus message in adjust_slice
+    # has to be awaited. to keep the internal state consistent, we acquire the lock here so we can execute
+    # the critical section without the state changing in the meantime
+    async with rc.lock:
+        existing_alloc = rc.get_allocation(uid)
+        if not existing_alloc is None:
+            logger.warning(f"user '{uid}' already had an existing session after login, indicating that the logout event was never emitted. is this a bug in systemd/logind?")
+            _, alloc_uuid, _, _ = existing_alloc
+
+            try:
+                rc.force_release_allocation(alloc_uuid=alloc_uuid)
+            except Exception as e:
+                error_message = f"failed to forcefully release existing allocation '{alloc_uuid}' for user '{uid}' during login"
+                logger.exception(error_message)
+                raise UnrecoverableError(error_message) from e
+
+        try:
+            _ = rc.force_create_allocation(uid=uid, memory=rc.default_memory, cores=rc.default_cores)
+        except UserHasExistingAllocationError:
+            logger.warning(f"user '{uid}' had an existing allocation after login, indicating that the previous session was not killed")
+        except Exception as e:
+            logger.exception(f"error during resource allocation for user '{uid}' during login: {str(e)}")
     
     try:
         await adjust_slice(bus=bus, uid=uid, memory=rc.default_memory, cores=rc.default_cores)
     except Exception as e:
-        logger.exception(f"error during slice adjustment for user '{uid}' during login:\n{str(e)}")
+        logger.exception(f"error during slice adjustment for user '{uid}' during login: {str(e)}")
 
     logger.info(f"created new allocation for user '{uid}' with {rc.default_memory} bytes of memory and {rc.default_cores} CPUs during login")
-
     return
 
+@debug_log_entry_exit
 async def handle_user_logout(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     uid, _ = msg.body
     if not rbac.user_is_controlled(uid):
+        logger.debug(f"ignoring event for user '{uid}'")
         return
 
-    user_allocation = rc.get_allocation(uid)
-    if user_allocation is None:
-        return
+    # even though force_release_allocation does not use a transaction for committing the new data,
+    # we want to await any other ongoing transaction in the ResourceCounter class. the logout function may be triggered while awaiting
+    # another concurrent call for another function that interacts with the ResourceCounter class. by first acquiring the lock, we can make sure
+    # that the internal state is correct
+    async with rc.lock:
+        user_allocation = rc.get_allocation(uid)
+        if user_allocation is None:
+            return
 
-    # TODO: since the login will always trigger a new allocation with default resources,
-    #       is there even a need to reduce them here? can we just release the allocation since
-    #       the user will not be around to work with them anyways?
-    try:
-        _ = rc.release_allocation(user_allocation[1])
-    except Exception as e:
-        logger.exception(f"error during resource release for user '{uid}' during logout:\n{str(e)}")
+        # there are a couple of cases when not setting the slice to some value here can lead to unexpected results:
+        #   - lingering is enabled for some users: their sessions will always remain active, so the resources of running processes will never be lowered
+        #   - KillUserProcesses is not set: processes like a screen session will remain after logout, so if the user has some intensive processes running, their resources will not be accounted for
+        # Since we warn against both those cases during startup, this is all we can do to guarantee correct behavior. if both of those values are properly set,
+        # the session should always go away fully and resource accounting should be correct
+        try:
+            _ = rc.force_release_allocation(user_allocation[1])
+        except Exception as e:
+            error_message = f"error during resource release for user '{uid}' during logout:\n{str(e)}"
+            logger.exception(error_message)
+            raise UnrecoverableError(error_message) from e
 
     logger.info(f"released allocation for user '{uid}' after logout")
-
     return
 
 def signal_msg_handler(state: dict[str, Any], msg: dbus_fast.Message):
@@ -1007,10 +1265,10 @@ def signal_msg_handler(state: dict[str, Any], msg: dbus_fast.Message):
     if (msg.interface == "org.freedesktop.login1.Manager" and msg.message_type == dbus_fast.MessageType.SIGNAL):
         match msg.member:
             case "UserNew":
-                asyncio.create_task(handle_user_login(rc, rbac, bus, msg))
+                asyncio.create_task(handle_user_login(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case "UserRemoved":
-                asyncio.create_task(handle_user_logout(rc, rbac, bus, msg))
+                asyncio.create_task(handle_user_logout(rc, rbac, bus, msg)).add_done_callback(partial(check_task_return, msg=msg))
                 return_code = True
             case _:
                 return_code = False
@@ -1173,6 +1431,55 @@ async def add_match_rule(bus: dbus_fast.aio.MessageBus, match_rule: str) -> None
     await bus.call(msg)
     return
 
+async def check_kill_user_processes_is_set(bus: dbus_fast.aio.MessageBus):
+    try:
+        response = await bus.call(
+            dbus_fast.Message(
+                destination="org.freedesktop.login1",
+                path="/org/freedesktop/login1",
+                interface="org.freedesktop.DBus.Properties",
+                member="Get",
+                signature="ss",
+                body=["org.freedesktop.login1.Manager", "KillUserProcesses"]
+            )
+        )
+    except Exception as e:
+        raise RuntimeError("Could not read value of KillUserProcesses during startup") from e
+
+    return response.body[0].value
+
+async def check_user_lingering(controlled_users: list[int], bus: dbus_fast.aio.MessageBus):
+    reqs = {}
+    for uid in controlled_users:
+        info_result = asyncio.create_task(
+            bus.call(
+                dbus_fast.Message(
+                    destination="org.freedesktop.login1",
+                    path=f"/org/freedesktop/login1/user/_{uid}",
+                    interface="org.freedesktop.DBus.Properties",
+                    member="Get",
+                    signature="ss",
+                    body=["org.freedesktop.login1.User", "Linger"]
+                )
+            )
+        )
+        reqs[info_result] = uid
+
+    done, pending = await asyncio.wait(reqs)
+    if len(pending) > 0:
+        raise RuntimeError("failed to get responses to all calls in time")
+
+    result = {}
+    for fut in done:
+        uid = reqs[fut]
+        msg: dbus_fast.Message = fut.result()
+        if msg.message_type == dbus_fast.constants.MessageType.ERROR:
+            raise ValueError(f"could not get value of linger flag for user '{uid}': {msg.body[0]}")
+
+        result[uid] = msg.body[0].value
+
+    return result
+
 async def get_existing_allocations_after_start(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus):
     try:
         active_users_response = await bus.call(
@@ -1199,7 +1506,7 @@ async def get_existing_allocations_after_start(rc: ResourceCounter, rbac: RBAC, 
         slice_path = f"/org/freedesktop/systemd1/unit/user_2d{uid}_2eslice"
 
         memory_result = asyncio.create_task(
-                bus.call(
+            bus.call(
                 dbus_fast.Message(
                     destination="org.freedesktop.systemd1",
                     path=slice_path,
@@ -1233,22 +1540,35 @@ async def get_existing_allocations_after_start(rc: ResourceCounter, rbac: RBAC, 
     user_resources = {}
     for fut in done:
         uid, resource_type = reqs[fut]
-        result_value = fut.result().body[0].value
+        msg: dbus_fast.Message = fut.result()
+        if msg.message_type == dbus_fast.constants.MessageType.ERROR:
+            raise RuntimeError(f"Could not get slice information for user '{uid}': {msg.body[0]}")
+
+        result_value = msg.body[0].value
 
         if not uid in user_resources:
             user_resources[uid] = {}
         if resource_type == "memory":
             user_resources[uid]["memory"] = result_value if result_value != SYSTEMD_MEMORY_INFINITY else None
-        if result_value == "cpu":
-            user_resources[uid]["cpu"] = result_value if result_value != SYSTEMD_CPU_INFINITY else None
+        if resource_type == "cpu":
+            user_resources[uid]["cpu"] = int(result_value / 1_000_000) if result_value != SYSTEMD_CPU_INFINITY else None
 
-    for uid, resources in user_resources.items():
-        # assume in this case that these settings are by design and outside of the control of resguard
-        # assume that default settings of infinity are the default for release allocations
-        if resources["memory"] is None or resources["cpu"] is None:
-            continue
+    async with rc.lock:
+        for uid, resources in user_resources.items():
+            memory_present = "memory" in resources
+            cpu_present = "cpu" in resources
+            if not (memory_present and cpu_present):
+                raise RuntimeError(f"not all resources detected in daemon response: {', '.join([name for name, present in zip(["cpu", "memory"], [cpu_present, memory_present]) if not present])}")
+        
+            # assume in this case that these settings are by design and outside of the control of resguard
+            # assume that default settings of infinity are the default for release allocations
+            if resources["memory"] is None or resources["cpu"] is None:
+                continue
 
-        _ = rc.create_allocation(uid=uid, memory=resources["memory"], cores=resources["cpu"])
+            # we want to immitate the system state, so if there is overallocation after a restart, that is what it is..
+            _ = rc.force_create_allocation(uid=uid, memory=resources["memory"], cores=resources["cpu"])
+
+    return
 
 async def main():
     argparser = argparse.ArgumentParser(
@@ -1293,10 +1613,24 @@ async def main():
     except Exception as e:
         raise RuntimeError(f"could not establish bus connection") from e
 
-    user_login_match_rule = f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='UserNew',path='/org/freedesktop/login1'"
-    user_logout_match_rule = f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='UserRemoved',path='/org/freedesktop/login1'"
+    kill_processes_set = await check_kill_user_processes_is_set(bus)
+    if not kill_processes_set:
+        warnings.warn(f"KillUserProcesses is not set in /etc/systemd/logind.conf! It is strongly recommended to set this value as otherwise, resource accounting will be wrong when users log out but their proccesses remain active")
+
+    user_linger = await check_user_lingering(controlled_users=config.controlled_users, bus=bus)
+    have_lingering_activated = []
+    for k, v in user_linger.items():
+        if v:
+            have_lingering_activated.append(str(k))
+
+    if len(have_lingering_activated) > 0:
+        warnings.warn(f"Some users have lingering enabled for their accounts! Resource accounting will be wrong as their sessions will never end. Affected UIDs are: {', '.join(have_lingering_activated)}")
+
     try:
+        user_login_match_rule = f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='UserNew',path='/org/freedesktop/login1'"
         await add_match_rule(bus, user_login_match_rule)
+        
+        user_logout_match_rule = f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='UserRemoved',path='/org/freedesktop/login1'"
         await add_match_rule(bus, user_logout_match_rule)
     except Exception as e:
         raise RuntimeError("could not attach user login and logout signals") from e
@@ -1305,4 +1639,5 @@ async def main():
 
     await bus.wait_for_disconnect()
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
