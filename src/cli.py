@@ -245,7 +245,7 @@ async def main():
             case CreateCall(memory=memory, cores=cores, target_uid=target_uid):
                 try:
                     if not target_uid is None:
-                        daemon_response = await interface.call_create_allocation(memory, cores, [("target_uid", dbus_fast.Variant("s", str(target_uid)))]) # type: ignore
+                        daemon_response = await interface.call_create_allocation(memory, cores, [("target_uid", dbus_fast.Variant("t", int(target_uid)))]) # type: ignore
                     else:
                         daemon_response = await interface.call_create_allocation(memory, cores, []) # type: ignore
                 except dbus_fast.DBusError as e:
@@ -271,7 +271,7 @@ async def main():
             case AdjustCall(allocation_uuid=alloc_uuid, memory=memory, cores=cores, target_uid=target_uid):
                 try:
                     if not target_uid is None:
-                        daemon_response = await interface.call_adjust_allocation(alloc_uuid, memory, cores, [("target_uid", dbus_fast.Variant("s", str(target_uid)))]) # type: ignore
+                        daemon_response = await interface.call_adjust_allocation(alloc_uuid, memory, cores, [("target_uid", dbus_fast.Variant("t", int(target_uid)))]) # type: ignore
                     else:
                         daemon_response = await interface.call_adjust_allocation(alloc_uuid, memory, cores, []) # type: ignore
                 except dbus_fast.DBusError as e:
@@ -294,7 +294,7 @@ async def main():
             case ReleaseCall(allocation_uuid=alloc_uuid, target_uid=target_uid):
                 try:
                     if not target_uid is None:
-                        daemon_response = await interface.call_release_allocation(alloc_uuid, [("target_uid", dbus_fast.Variant("s", str(target_uid)))]) # type: ignore
+                        daemon_response = await interface.call_release_allocation(alloc_uuid, [("target_uid", dbus_fast.Variant("t", int(target_uid)))]) # type: ignore
                     else:
                         daemon_response = await interface.call_release_allocation(alloc_uuid, []) # type: ignore
                 except dbus_fast.DBusError as e:
@@ -328,7 +328,7 @@ async def main():
                                 sys.exit(1)
 
                     if not target_uid is None:
-                        uid, allocation_uuid, memory, cores = await interface.call_get_allocation([("target_uid", dbus_fast.Variant("s", str(target_uid)))]) # type: ignore
+                        uid, allocation_uuid, memory, cores = await interface.call_get_allocation([("target_uid", dbus_fast.Variant("t", int(target_uid)))]) # type: ignore
                     else:
                         uid, allocation_uuid, memory, cores = await interface.call_get_allocation([]) # type: ignore
                 except dbus_fast.DBusError as e:
