@@ -1,4 +1,3 @@
-import inspect
 import os
 import re
 import sys
@@ -9,7 +8,6 @@ import logging
 import asyncio
 import tomllib
 import argparse
-import warnings
 
 import dbus_fast
 import dbus_fast.aio
@@ -169,26 +167,28 @@ class RBACPermission(StrEnum):
 class RBAC(object):
     def __init__(self) -> None:
         self._users = {}
+        self._user_is_controlled = {}
         self._default_deny_perms = {v: False for v in RBACPermission}
 
-    def add_user(self, uid: int):
-        if uid in self._users:
+    def add_user(self, uid: int, is_resource_controlled: bool):
+        if (uid in self._users) or (uid in self._user_is_controlled):
             raise ValueError(f"user '{uid}' already exists")
 
         self._users[uid] = copy.deepcopy(self._default_deny_perms)
+        self._user_is_controlled[uid] = is_resource_controlled
 
     def set_user_permissions(self, uid: int, permissions: list[RBACPermission]):
-        if not uid in self._users:
+        if not (uid in self._users and uid in self._user_is_controlled):
             raise ValueError(f"user '{uid}' does not exist")
 
         for perm in permissions:
             self._users[uid][perm] = True
 
-    def user_is_controlled(self, uid: int):
-        return uid in self._users
+    def user_is_resource_controlled(self, uid: int):
+        return uid in self._user_is_controlled
 
     def user_has_permission(self, uid: int, permission: RBACPermission) -> bool:
-        if not uid in self._users:
+        if not (uid in self._users and uid in self._user_is_controlled):
             raise UserDoesNotExistError(f"user '{uid}' does not exist")
         
         return self._users[uid][permission]
@@ -1020,8 +1020,8 @@ async def handle_get_allocation(rc: ResourceCounter, bus: dbus_fast.aio.MessageB
 @debug_log_entry_exit_async
 async def handle_get_available_resources(rc: ResourceCounter, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message, caller_uid: int, target_uid: int):
     async with rc.lock:
-        available_cores = rc.get_available_cores()
-        available_memory = rc.get_available_memory()
+        available_cores = max(rc.get_available_cores(), 0)
+        available_memory = max(rc.get_available_memory(), 0)
 
     logger.info(f"user '{caller_uid}' requested information on available resources")
     ret_msg = dbus_fast.Message.new_method_return(
@@ -1122,8 +1122,8 @@ def service_msg_handler(state: dict[str, Any], msg: dbus_fast.Message):
 @debug_log_entry_exit_async
 async def handle_user_login(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     uid, _ = msg.body
-    if not rbac.user_is_controlled(uid):
-        logger.debug(f"ignoring event for user '{uid}'")
+    if not rbac.user_is_resource_controlled(uid):
+        logger.debug(f"ignoring login event for user '{uid}'")
         return
 
     # Even though force_create_allocation will bypass any transaction scheme on the ResourceCounter, the internal
@@ -1162,12 +1162,12 @@ async def handle_user_login(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.
             logger.exception(error_message)
             raise UnrecoverableError(error_message) from e
     
-    try:
-        await adjust_slice(bus=bus, uid=uid, memory=rc.default_memory, cores=rc.default_cores)
-    except Exception as e:
-        error_message = f"error during slice adjustment for user '{uid}' during login: {str(e)}"
-        logger.exception(error_message)
-        raise UnrecoverableError(error_message) from e
+        try:
+            await adjust_slice(bus=bus, uid=uid, memory=rc.default_memory, cores=rc.default_cores)
+        except Exception as e:
+            error_message = f"error during slice adjustment for user '{uid}' during login: {str(e)}"
+            logger.exception(error_message)
+            raise UnrecoverableError(error_message) from e
 
     logger.info(f"created new allocation for user '{uid}' with {rc.default_memory} bytes of memory and {rc.default_cores} CPUs during login")
     return
@@ -1175,8 +1175,8 @@ async def handle_user_login(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.
 @debug_log_entry_exit_async
 async def handle_user_logout(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus, msg: dbus_fast.Message):
     uid, _ = msg.body
-    if not rbac.user_is_controlled(uid):
-        logger.debug(f"ignoring event for user '{uid}'")
+    if not rbac.user_is_resource_controlled(uid):
+        logger.debug(f"ignoring logout event for user '{uid}'")
         return
 
     # even though force_release_allocation does not use a transaction for committing the new data,
@@ -1402,50 +1402,21 @@ async def check_kill_user_processes_is_set(bus: dbus_fast.aio.MessageBus):
 
     return response.body[0].value
 
-async def check_user_lingering(controlled_users: list[int], bus: dbus_fast.aio.MessageBus):
-    reqs = {}
-    for uid in controlled_users:
-        info_result = asyncio.create_task(
-            bus.call(
-                dbus_fast.Message(
-                    destination="org.freedesktop.login1",
-                    path=f"/org/freedesktop/login1/user/_{uid}",
-                    interface="org.freedesktop.DBus.Properties",
-                    member="Get",
-                    signature="ss",
-                    body=["org.freedesktop.login1.User", "Linger"]
-                )
+async def recover_existing_allocations_after_start(controlled_uids: list[int], rc: ResourceCounter, bus: dbus_fast.aio.MessageBus):
+    try:
+        active_users_response = await bus.call(
+            dbus_fast.Message(
+                destination="org.freedesktop.login1",
+                path="/org/freedesktop/login1",
+                interface="org.freedesktop.login1.Manager",
+                member="ListUsers",
+                body=[]
             )
         )
-        reqs[info_result] = uid
+    except Exception as e:
+        raise RuntimeError("could not get active users on system") from e
 
-    done, pending = await asyncio.wait(reqs)
-    if len(pending) > 0:
-        raise RuntimeError("failed to get responses to all calls in time")
-
-    result = {}
-    for fut in done:
-        uid = reqs[fut]
-        msg: dbus_fast.Message = fut.result()
-        if msg.message_type == dbus_fast.constants.MessageType.ERROR:
-            raise ValueError(f"could not get value of linger flag for user '{uid}': {msg.body[0]}")
-
-        result[uid] = msg.body[0].value
-
-    return result
-
-async def get_existing_allocations_after_start(rc: ResourceCounter, rbac: RBAC, bus: dbus_fast.aio.MessageBus):
-    active_users_response = await bus.call(
-        dbus_fast.Message(
-            destination="org.freedesktop.login1",
-            path="/org/freedesktop/login1",
-            interface="org.freedesktop.login1.Manager",
-            member="ListUsers"
-        )
-    )
-
-    active_uids = [elem[0] for elem in active_users_response.body[0]]
-    controlled_active_uids = [active_uid for active_uid in active_uids if rbac.user_is_controlled(active_uid)]
+    controlled_active_uids = [elem[0] for elem in active_users_response.body[0] if elem[0] in controlled_uids]
 
     if len(controlled_active_uids) == 0:
         return
@@ -1510,14 +1481,17 @@ async def get_existing_allocations_after_start(rc: ResourceCounter, rbac: RBAC, 
             cpu_present = "cpu" in resources
             if not (memory_present and cpu_present):
                 raise RuntimeError(f"not all resources detected in daemon response: {', '.join([name for name, present in zip(["cpu", "memory"], [cpu_present, memory_present]) if not present])}")
-        
-            # assume in this case that these settings are by design and outside of the control of resguard
-            # assume that default settings of infinity are the default for release allocations
-            if resources["memory"] is None or resources["cpu"] is None:
-                continue
 
-            # we want to immitate the system state, so if there is overallocation after a restart, that is what it is..
-            _ = rc.force_create_allocation(uid=uid, memory=resources["memory"], cores=resources["cpu"])
+            # If either value (or both) are None, meaning they are unset, we allocate the default
+            if resources["memory"] is None or resources["cpu"] is None:
+                try:
+                    await adjust_slice(bus=bus, uid=uid, memory=rc.default_memory, cores=rc.default_cores)
+                except Exception as e:
+                    raise RuntimeError(f"failed to set default allocation for user '{uid}' after daemon start")
+                _ = rc.force_create_allocation(uid=uid, memory=rc.default_memory, cores=rc.default_cores)
+            else:
+                # we want to immitate the system state, so if there is overallocation after a restart, that is what it is..
+                _ = rc.force_create_allocation(uid=uid, memory=resources["memory"], cores=resources["cpu"])
 
     return
 
@@ -1583,8 +1557,8 @@ async def main(cm: CleanupManager):
     bus = dbus_fast.aio.MessageBus(bus_type=dbus_fast.BusType.SYSTEM)
 
     rbac = RBAC()
-    for uid in config.controlled_users:
-        rbac.add_user(uid=uid)
+    for uid in config.user_permissions.keys():
+        rbac.add_user(uid=uid, is_resource_controlled=uid in config.controlled_users)
     for uid, permissions in config.user_permissions.items():
         rbac.set_user_permissions(uid, permissions=permissions)
 
@@ -1609,19 +1583,6 @@ async def main(cm: CleanupManager):
     except Exception as e:
         raise RuntimeError(f"could not establish bus connection") from e
 
-    kill_processes_set = await check_kill_user_processes_is_set(bus)
-    if not kill_processes_set:
-        logger.warning(f"KillUserProcesses is not set in /etc/systemd/logind.conf! It is strongly recommended to set this value as otherwise, resource accounting will be wrong when users log out but their proccesses remain active")
-
-    user_linger = await check_user_lingering(controlled_users=config.controlled_users, bus=bus)
-    have_lingering_activated = []
-    for k, v in user_linger.items():
-        if v:
-            have_lingering_activated.append(str(k))
-
-    if len(have_lingering_activated) > 0:
-        logger.warning(f"Some users have lingering enabled for their accounts! Resource accounting will be wrong as their sessions will never end. Affected UIDs are: {', '.join(have_lingering_activated)}")
-
     try:
         user_login_match_rule = f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='UserNew',path='/org/freedesktop/login1'"
         await add_match_rule(bus, user_login_match_rule)
@@ -1631,8 +1592,13 @@ async def main(cm: CleanupManager):
     except Exception as e:
         raise RuntimeError("could not attach user login and logout signals") from e
 
+    kill_processes_set = await check_kill_user_processes_is_set(bus)
+    if not kill_processes_set:
+        logger.error(f"KillUserProcesses is not set in /etc/systemd/logind.conf! Resource accounting will be wrong when users log out but their proccesses remain active")
+        raise RuntimeError("KillUserProcesses is not enabled on virtual machine!")
+
     try:
-        await get_existing_allocations_after_start(rc=rc, rbac=rbac, bus=bus)
+        await recover_existing_allocations_after_start(controlled_uids=config.controlled_users, rc=rc, bus=bus)
     except Exception as e:
         raise RuntimeError(f"could not get existing allocations after restart") from e
 
