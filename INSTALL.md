@@ -1,5 +1,4 @@
 # Installation
----
 The tool expects to be installed at `/opt/src/resguard`. If you want to install it to a different location, change the files in the `install` folder accordingly. A Python virtual environment with `dbus-fast` is required in order to run the `resguard` daemon and CLI. The following steps detail how to setup the daemon from scratch.
 
 ### Acquire the sources
