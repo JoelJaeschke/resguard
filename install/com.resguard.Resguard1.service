@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=com.resguard.Resguard1
+Exec=/opt/src/resguard/venv/bin/python /opt/src/resguard/src/daemon.py --config /opt/src/resguard/config.toml
+User=root
+SystemdService=dbus-com.resguard.Resguard1.service

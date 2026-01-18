@@ -1,0 +1,2 @@
+#!/bin/bash
+/opt/src/resguard/venv/bin/python /opt/src/resguard/src/cli.py "$@"

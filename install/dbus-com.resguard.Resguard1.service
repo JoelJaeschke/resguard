@@ -1,0 +1,17 @@
+[Unit]
+Description=Resguard Service
+
+[Service]
+Type=dbus
+BusName=com.resguard.Resguard1
+ExecStart=/opt/src/resguard/venv/bin/python /opt/src/resguard/src/daemon.py --config /opt/src/resguard/config.toml
+Restart=on-abort
+ProtectSystem=true
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=true
+User=root
+
+[Install]
+WantedBy=multi-user.target
