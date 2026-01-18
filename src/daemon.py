@@ -167,7 +167,7 @@ class RBACPermission(StrEnum):
 class RBAC(object):
     def __init__(self) -> None:
         self._users = {}
-        self._user_is_controlled = {}
+        self._user_is_controlled = set()
         self._default_deny_perms = {v: False for v in RBACPermission}
 
     def add_user(self, uid: int, is_resource_controlled: bool):
@@ -175,10 +175,11 @@ class RBAC(object):
             raise ValueError(f"user '{uid}' already exists")
 
         self._users[uid] = copy.deepcopy(self._default_deny_perms)
-        self._user_is_controlled[uid] = is_resource_controlled
+        if is_resource_controlled:
+            self._user_is_controlled.add(uid)
 
     def set_user_permissions(self, uid: int, permissions: list[RBACPermission]):
-        if not (uid in self._users and uid in self._user_is_controlled):
+        if not uid in self._users:
             raise ValueError(f"user '{uid}' does not exist")
 
         for perm in permissions:
@@ -188,9 +189,9 @@ class RBAC(object):
         return uid in self._user_is_controlled
 
     def user_has_permission(self, uid: int, permission: RBACPermission) -> bool:
-        if not (uid in self._users and uid in self._user_is_controlled):
+        if not uid in self._users:
             raise UserDoesNotExistError(f"user '{uid}' does not exist")
-        
+
         return self._users[uid][permission]
 
 RESGUARD_OP_REQUIRED_ROLES = {
@@ -459,6 +460,22 @@ class ResourceCounter:
 class UnrecoverableError(Exception):
     ...
 
+async def uid_is_logged_in(bus: dbus_fast.aio.MessageBus, uid: int) -> bool:
+    assert isinstance(uid, int), f"uid arguments needs to be an integer, but got type '{type(uid)}' instead"
+
+    active_users_response = await bus.call(
+        dbus_fast.Message(
+            destination="org.freedesktop.login1",
+            path="/org/freedesktop/login1",
+            interface="org.freedesktop.login1.Manager",
+            member="ListUsers",
+            body=[]
+        )
+    )
+    if active_users_response.message_type == dbus_fast.constants.MessageType.ERROR:
+        raise RuntimeError(f"received error when tryin got get logged-in users: {active_users_response.body}")
+    return uid in active_users_response.body[0]
+
 async def get_user_uid(bus: dbus_fast.aio.MessageBus, caller: str) -> int:
     msg = dbus_fast.Message(
         destination="org.freedesktop.DBus",
@@ -657,6 +674,28 @@ async def handle_create_allocation(rc: ResourceCounter, bus: dbus_fast.aio.Messa
 
     # critical section in which we rely on constant internal state of the ResourceCounter
     async with rc.lock:
+        try:
+            target_is_logged_in = await uid_is_logged_in(bus, target_uid)
+        except Exception as e:
+            error_message = str(e)
+            logger.exception(error_message)
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.INTERNAL_ERROR,
+                error_text=error_message
+            )
+            await bus.send(ret_msg)
+            return
+
+        if not target_is_logged_in:
+            ret_msg = dbus_fast.Message.new_error(
+                msg,
+                error_name=dbus_fast.constants.ErrorType.CLIENT_ERROR,
+                error_text=f"trying to create allocation for user '{target_uid}' is not possible because they are not logged in"
+            )
+            await bus.send(ret_msg)
+            return
+
         if not rc.get_allocation(target_uid) is None:
             ret_msg = dbus_fast.Message.new_error(
                 msg,
@@ -1402,7 +1441,7 @@ async def check_kill_user_processes_is_set(bus: dbus_fast.aio.MessageBus):
 
     return response.body[0].value
 
-async def recover_existing_allocations_after_start(controlled_uids: list[int], rc: ResourceCounter, bus: dbus_fast.aio.MessageBus):
+async def recover_existing_allocations_after_start(controlled_uids: list[int], rc: ResourceCounter, bus: dbus_fast.aio.MessageBus) -> int:
     try:
         active_users_response = await bus.call(
             dbus_fast.Message(
@@ -1419,7 +1458,7 @@ async def recover_existing_allocations_after_start(controlled_uids: list[int], r
     controlled_active_uids = [elem[0] for elem in active_users_response.body[0] if elem[0] in controlled_uids]
 
     if len(controlled_active_uids) == 0:
-        return
+        return 0
 
     reqs = {}
     for uid in controlled_active_uids:
@@ -1493,7 +1532,7 @@ async def recover_existing_allocations_after_start(controlled_uids: list[int], r
                 # we want to immitate the system state, so if there is overallocation after a restart, that is what it is..
                 _ = rc.force_create_allocation(uid=uid, memory=resources["memory"], cores=resources["cpu"])
 
-    return
+    return len(controlled_active_uids)
 
 class CleanupManager(object):
     def __init__(self, objects: Optional[dict[str, Any]] = None, handlers: Optional[dict[str, Callable[[Any], None]]] = None) -> None:
@@ -1539,6 +1578,8 @@ def cleanup_bus(bus: dbus_fast.aio.MessageBus):
     bus.disconnect()
 
 async def main(cm: CleanupManager):
+    logger.info("resguard daemon starting...")
+
     argparser = argparse.ArgumentParser(
         prog="resguard",
         description="resguard is a daemon to manage computational resources on multi-user workstations using a per-user allocation scheme"
@@ -1547,6 +1588,7 @@ async def main(cm: CleanupManager):
 
     args = argparser.parse_args()
     config = read_config(args.config)
+    logger.info(f"read config from '{args.config}'")
 
     rc = ResourceCounter(
         min_memory=config.min_memory, min_cores=config.min_cores,
@@ -1582,6 +1624,7 @@ async def main(cm: CleanupManager):
         raise RuntimeError(f"could not establish bus connection at '{RESGUARD_SERVICE_NAME}', is another instance already running?") from e
     except Exception as e:
         raise RuntimeError(f"could not establish bus connection") from e
+    logger.info("connected to system bus")
 
     try:
         user_login_match_rule = f"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='UserNew',path='/org/freedesktop/login1'"
@@ -1598,10 +1641,12 @@ async def main(cm: CleanupManager):
         raise RuntimeError("KillUserProcesses is not enabled on virtual machine!")
 
     try:
-        await recover_existing_allocations_after_start(controlled_uids=config.controlled_users, rc=rc, bus=bus)
+        num_allocated_uids = await recover_existing_allocations_after_start(controlled_uids=config.controlled_users, rc=rc, bus=bus)
     except Exception as e:
         raise RuntimeError(f"could not get existing allocations after restart") from e
+    logger.info(f"recovered limits for {num_allocated_uids} users")
 
+    logger.info("initialization procedure complete")
     await bus.wait_for_disconnect()
 
 if __name__ == "__main__":
