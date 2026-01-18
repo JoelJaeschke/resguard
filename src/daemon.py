@@ -1319,7 +1319,6 @@ def aux_msg_handler(machine_id: str, msg: dbus_fast.Message):
 
 @dataclass(frozen=True)
 class Config:
-    database_path: str
     controlled_users: list[int]
     user_permissions: dict[int, list[RBACPermission]]
     min_cores: int
@@ -1338,7 +1337,6 @@ def read_config(path: str) -> Config:
 
     missing_keys = []
     required_keys = [
-        ("resguard", "database_path"),
         ("users", "controlled_users"),
         ("users", "permissions"),
         ("resources", "min_memory"),
@@ -1357,8 +1355,6 @@ def read_config(path: str) -> Config:
         raise ValueError(f"missing keys from config data: {', '.join(missing_keys_string)}")
 
     try:
-        database_path = str(config_data["resguard"]["database_path"])
-
         controlled_users = [int(elem) for elem in config_data["users"]["controlled_users"]]
         rbac_reverse_lookup = {
             v.value: v for v in RBACPermission
@@ -1394,7 +1390,6 @@ def read_config(path: str) -> Config:
         raise ValueError("could not parse configuration data") from e
     
     return Config(
-        database_path=database_path,
         controlled_users=controlled_users,
         user_permissions=user_permissions,
         min_cores=min_cores,

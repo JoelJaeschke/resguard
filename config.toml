@@ -1,0 +1,15 @@
+[users]
+controlled_users = [ 1000, 1001, 1002 ]
+permissions = [
+    { 1000 = [ "GetAvailableResources", "CreateAllocationForSelf", "AdjustAllocationForSelf", "ReleaseAllocationForSelf", "ListAllocationForSelf", "CreateAllocationForOther", "AdjustAllocationForOther", "ReleaseAllocationForOther", "ListAllocationForOther" ] },
+    { 1001 = [ "GetAvailableResources", "AdjustAllocationForSelf", "ListAllocationForSelf" ] },
+    { 1002 = [ "GetAvailableResources", "AdjustAllocationForSelf", "ListAllocationForSelf" ] }
+]
+
+[resources]
+min_cores = 2
+min_memory = "512MB"
+max_cores = 8
+max_memory = "8GB"
+default_cores = 2
+default_memory = "2GB"
