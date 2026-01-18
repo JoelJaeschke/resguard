@@ -1,4 +1,3 @@
-#!/home/meep/Documents/Code/resguard/.venv/bin/python
 import sys
 import asyncio
 import argparse
@@ -97,8 +96,10 @@ def create_parser() -> argparse.ArgumentParser:
     release_parser.add_argument("-a", "--allocation", action="store", required=True, help="UUID of the allocation, can be acquired by calling 'get-allocation' for example")
     release_parser.add_argument("-t", "--targetuid", action="store", required=False, help="The target UID for which to create the allocation")
 
-    getalloc_parser = subcommands_parser.add_parser(name="list", help="List the existing allocation and available resources on the system")
+    getalloc_parser = subcommands_parser.add_parser(name="list-allocation", help="List the existing allocation and available resources on the system")
     getalloc_parser.add_argument("-t", "--targetuid", action="store", required=False, help="The target UID for which to list the allocation")
+
+    getavailable_parser = subcommands_parser.add_parser(name="list-available", help="List currently available resources on the system")
 
     return global_parser
 
@@ -124,6 +125,9 @@ def parse_cpu_or_exit(val: str) -> int:
 
     if cores <= 0:
         print(f"Value for 'cores' argument needs to be larger than 0, got '{cores}' instead", file=sys.stderr)
+        sys.exit(1)
+    if cores > 65536:
+        print(f"Value for 'cores' arguments needs to be smaller than 65536, but got '{cores}' instead", file=sys.stderr)
         sys.exit(1)
         
     return cores
@@ -178,15 +182,19 @@ class ReleaseCall:
     target_uid: Optional[int]
 
 @dataclasses.dataclass
-class ListCall:
+class ListAllocationCall:
     target_uid: Optional[int]
+
+@dataclasses.dataclass
+class ListAvailableCall:
+    ...
 
 async def main():
     parser = create_parser()
     args = parser.parse_args()
     command = args.command
 
-    call: Optional[Union[CreateCall, AdjustCall, ReleaseCall, ListCall]] = None
+    call: Optional[Union[CreateCall, AdjustCall, ReleaseCall, ListAllocationCall, ListAvailableCall]] = None
     match command:
         case "create":
             call = parse_argparse_args_to_call(
@@ -212,13 +220,21 @@ async def main():
                 key_map={"allocation": "allocation_uuid","targetuid": "target_uid"},
                 return_class=ReleaseCall
             )
-        case "list":
+        case "list-allocation":
             call = parse_argparse_args_to_call(
                 args,
                 key_parsers={"targetuid": parse_target_uid_or_exit},
                 key_required={"targetuid": False},
                 key_map={"targetuid": "target_uid"},
-                return_class=ListCall
+                return_class=ListAllocationCall
+            )
+        case "list-available":
+            call = parse_argparse_args_to_call(
+                args,
+                key_parsers={},
+                key_required={},
+                key_map={},
+                return_class=ListAvailableCall
             )
         case _:
             print(f"invalid argument '{command}' received", file=sys.stderr)
@@ -257,7 +273,7 @@ async def main():
                             print(f"Call to adjsut allocation failed!\nInvalid arguments: {str(e)}", file=sys.stderr)
                             sys.exit(1)
                         case dbus_fast.constants.ErrorType.CLIENT_ERROR:
-                            print(f"Call to create allocation failed, user already has an existing allocation\nError: {str(e)}", file=sys.stderr)
+                            print(f"Call to create allocation failed, user may already have an existing allocation or they are not logged in\nError: {str(e)}", file=sys.stderr)
                             sys.exit(1)
                         case dbus_fast.constants.ErrorType.LIMITS_EXCEEDED:
                             print(f"Call to adjust allocation failed!\nSystem limits exceeded: {str(e)}", file=sys.stderr)
@@ -311,7 +327,7 @@ async def main():
                         case _:
                             print(f"Call to get allocation failed!\nError: {str(e)}")
                             sys.exit(1)
-            case ListCall(target_uid=target_uid):
+            case ListAllocationCall(target_uid=target_uid):
                 try:
                     try:
                         available_memory, available_cores = await interface.call_get_available_resources() # type: ignore
@@ -351,6 +367,26 @@ async def main():
                     "allocation_uuid": allocation_uuid,
                     "memory": int_to_memory(memory, get_closest_memory_unit(memory)),
                     "cores": cores,
+                    "available_memory": int_to_memory(available_memory, get_closest_memory_unit(available_memory)),
+                    "available_cores": available_cores
+                })
+                print(table_string)
+            case ListAvailableCall():
+                try:
+                    available_memory, available_cores = await interface.call_get_available_resources() # type: ignore
+                except dbus_fast.DBusError as e:
+                    match e.type:
+                        case dbus_fast.constants.ErrorType.ACCESS_DENIED:
+                            print(f"Call to get available resources failed!\nAccess error: {str(e)}", file=sys.stderr)
+                            sys.exit(1)
+                        case dbus_fast.constants.ErrorType.INTERNAL_ERROR:
+                            print(f"Call to get available resources failed!\nDaemon error: {str(e)}\n\nPlease contact a system administrator!", file=sys.stderr)
+                            sys.exit(1)
+                        case _:
+                            print(f"Call to get allocation failed!\nError: {str(e)}")
+                            sys.exit(1)
+
+                table_string = dict_to_table({
                     "available_memory": int_to_memory(available_memory, get_closest_memory_unit(available_memory)),
                     "available_cores": available_cores
                 })
